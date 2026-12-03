@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Runtime uploads (keep directory placeholder)
+uploads/*
+!uploads/.gitkeep
+
+# Logs & test coverage
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+coverage/
+
+# Build & temporary files
+dist/
+tmp/
+temp/
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.sw?
