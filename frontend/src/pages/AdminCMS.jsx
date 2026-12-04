@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  Clock,
   Database,
   Edit3,
   ExternalLink,
@@ -72,6 +73,9 @@ export default function AdminCMS() {
     orders,
     backendLive,
     adminUser,
+    sessionExpired,
+    sessionExpiredNotice,
+    clearSessionExpiredNotice,
     loginAdmin,
     logoutAdmin,
     refreshAdminData,
@@ -82,6 +86,8 @@ export default function AdminCMS() {
     saveCms,
     resetCms,
   } = useStore();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -89,6 +95,7 @@ export default function AdminCMS() {
   const [loginPassword, setLoginPassword] = useState('password123');
   const [loginError, setLoginError] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   // Products CMS state
   const [productSearch, setProductSearch] = useState('');
@@ -116,6 +123,15 @@ export default function AdminCMS() {
       refreshAdminData();
     }
   }, [adminUser, refreshAdminData]);
+
+  useEffect(() => {
+    if (!adminUser?.sessionExpiresAt) return undefined;
+    setNowTick(Date.now());
+    const id = setInterval(() => {
+      setNowTick(Date.now());
+    }, 30000);
+    return () => clearInterval(id);
+  }, [adminUser]);
 
   useEffect(() => {
     if (!mobileMenuOpen) return undefined;
@@ -195,6 +211,7 @@ export default function AdminCMS() {
         password: loginPassword,
         localDemo,
       });
+      navigate('/admin', { replace: true });
     } catch (err) {
       setLoginError(err.message || 'Sign-in failed');
     } finally {
@@ -277,6 +294,17 @@ export default function AdminCMS() {
     }
   };
 
+  const isLoginRoute = location.pathname === '/admin/login';
+
+  if (adminUser && isLoginRoute) {
+    return <Navigate to="/admin" replace />;
+  }
+
+  // Redirect unauthenticated requests to /admin/login unless the Session Expired overlay is counting down.
+  if (!adminUser && !sessionExpired && !isLoginRoute) {
+    return <Navigate to="/admin/login" replace />;
+  }
+
   // Admin Sign-In Gate (storefront users never sign in; only CMS admins do)
   if (!adminUser) {
     return (
@@ -303,13 +331,30 @@ export default function AdminCMS() {
             </Link>
           </div>
 
+          {sessionExpiredNotice && (
+            <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-start justify-between gap-2 text-xs font-medium text-amber-800">
+              <span className="flex items-center gap-1.5">
+                <Clock size={14} className="text-amber-600 flex-shrink-0" />
+                Your previous 2-hour session expired and was revoked. Please sign in again.
+              </span>
+              <button
+                type="button"
+                onClick={clearSessionExpiredNotice}
+                aria-label="Dismiss notice"
+                className="text-amber-700 hover:text-amber-900"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
           <div className="mb-5 p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between text-xs">
             <span className="flex items-center gap-1.5 font-semibold text-slate-700">
               <Database size={14} className={backendLive ? 'text-emerald-600' : 'text-amber-500'} />
               {backendLive ? 'Backend & MongoDB Live' : 'Backend Offline (Local Sync Ready)'}
             </span>
             <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-slate-200 text-slate-700">
-              Admin Only
+              2h Session
             </span>
           </div>
 
@@ -375,6 +420,16 @@ export default function AdminCMS() {
     { id: 'orders', label: 'Orders & WhatsApp', icon: ShoppingCart },
     { id: 'cms', label: 'Storefront Content CMS', icon: FileEdit },
   ];
+
+  const remainingMs = Math.max(
+    0,
+    Number(adminUser.sessionExpiresAt || 0) - nowTick
+  );
+  const remainingTotalMins = Math.ceil(remainingMs / 60000);
+  const remHours = Math.floor(remainingTotalMins / 60);
+  const remMins = remainingTotalMins % 60;
+  const sessionTimerLabel =
+    remHours > 0 ? `${remHours}h ${remMins}m left` : `${remMins}m left`;
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
@@ -445,6 +500,14 @@ export default function AdminCMS() {
         </nav>
 
         <div className="p-4 border-t border-white/10 space-y-2.5 flex-shrink-0">
+          <div className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg bg-white/5 border border-white/10">
+            <span className="flex items-center gap-1.5 font-medium text-slate-300">
+              <Clock size={13} className="text-sky-400" />
+              Session
+            </span>
+            <span className="font-bold text-sky-300">{sessionTimerLabel}</span>
+          </div>
+
           <div className="flex items-center gap-2 text-xs px-2.5 py-2 rounded-lg bg-white/5 border border-white/10">
             <span
               className={`w-2 h-2 rounded-full ${
@@ -465,9 +528,10 @@ export default function AdminCMS() {
           </Link>
           <button
             type="button"
-            onClick={() => {
+            onClick={async () => {
               setMobileMenuOpen(false);
-              logoutAdmin();
+              await logoutAdmin();
+              navigate('/admin/login', { replace: true });
             }}
             className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-300 hover:bg-red-500/15 transition-colors"
           >

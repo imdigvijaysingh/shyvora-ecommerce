@@ -9,7 +9,7 @@ import React, {
 import { useLocation } from 'react-router-dom';
 import { LoadingContext, useTopLoader } from './topLoaderContext';
 
-const MAX_SLOW_ASSET_WAIT_MS = 8000;
+const WATCHDOG_MAX_MS = 5500;
 
 function getNetworkProfile() {
   const conn =
@@ -23,6 +23,7 @@ function getNetworkProfile() {
     return {
       isSlow: false,
       minDelayMs: 220,
+      maxImageWaitMs: 1600,
       initialProgress: 42,
       trickleMs: 85,
       transitionMs: 140,
@@ -49,30 +50,33 @@ function getNetworkProfile() {
   if (isVerySlow) {
     return {
       isSlow: true,
-      minDelayMs: 420,
+      minDelayMs: 400,
+      maxImageWaitMs: 3200,
       initialProgress: 16,
-      trickleMs: 220,
-      transitionMs: 260,
-      completeHoldMs: 180,
-      fadeDurationMs: 220,
+      trickleMs: 200,
+      transitionMs: 240,
+      completeHoldMs: 160,
+      fadeDurationMs: 200,
     };
   }
 
   if (isModerateSlow) {
     return {
       isSlow: true,
-      minDelayMs: 320,
+      minDelayMs: 300,
+      maxImageWaitMs: 2400,
       initialProgress: 24,
-      trickleMs: 150,
-      transitionMs: 210,
-      completeHoldMs: 150,
-      fadeDurationMs: 190,
+      trickleMs: 140,
+      transitionMs: 200,
+      completeHoldMs: 140,
+      fadeDurationMs: 180,
     };
   }
 
   return {
     isSlow: false,
     minDelayMs: 220,
+    maxImageWaitMs: 1600,
     initialProgress: 42,
     trickleMs: 85,
     transitionMs: 140,
@@ -103,6 +107,7 @@ export function LoadingProvider({ children }) {
   const trickleIntervalRef = useRef(null);
   const completeTimerRef = useRef(null);
   const hideTimerRef = useRef(null);
+  const watchdogTimerRef = useRef(null);
   const raf1Ref = useRef(null);
   const raf2Ref = useRef(null);
 
@@ -119,6 +124,10 @@ export function LoadingProvider({ children }) {
       clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
+    if (watchdogTimerRef.current) {
+      clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
     if (raf1Ref.current) {
       cancelAnimationFrame(raf1Ref.current);
       raf1Ref.current = null;
@@ -130,17 +139,16 @@ export function LoadingProvider({ children }) {
   }, []);
 
   const finishBar = useCallback(
-    (targetRunId) => {
+    (targetRunId, force = false) => {
       if (targetRunId !== runIdRef.current) return;
-      if (activeRequestsRef.current > 0 || navPendingRef.current) return;
+      if (!force && (activeRequestsRef.current > 0 || navPendingRef.current)) {
+        return;
+      }
 
       const profile = profileRef.current;
       isBarRunningRef.current = false;
       hasPendingAssetsRef.current = false;
-      if (trickleIntervalRef.current) {
-        clearInterval(trickleIntervalRef.current);
-        trickleIntervalRef.current = null;
-      }
+      clearTimers();
 
       setTransitionMs(profile.transitionMs);
       setFadeDurationMs(profile.fadeDurationMs);
@@ -160,7 +168,7 @@ export function LoadingProvider({ children }) {
         }, profile.fadeDurationMs);
       }, profile.completeHoldMs);
     },
-    []
+    [clearTimers]
   );
 
   const startBar = useCallback(() => {
@@ -179,15 +187,26 @@ export function LoadingProvider({ children }) {
     setOpacity(1);
     setVisible(true);
 
+    // Watchdog guarantees the loader or page overlay can never remain stuck indefinitely.
+    watchdogTimerRef.current = setTimeout(() => {
+      if (token !== runIdRef.current) return;
+      activeRequestsRef.current = 0;
+      navPendingRef.current = false;
+      suspenseCountRef.current = 0;
+      finishBar(token, true);
+    }, WATCHDOG_MAX_MS);
+
     raf1Ref.current = requestAnimationFrame(() => {
+      if (!isBarRunningRef.current || token !== runIdRef.current) return;
       raf2Ref.current = requestAnimationFrame(() => {
-        if (token !== runIdRef.current) return;
+        if (!isBarRunningRef.current || token !== runIdRef.current) return;
         setIsTransitioning(true);
-        setProgress(profile.initialProgress);
+        setProgress((prev) => Math.max(prev, profile.initialProgress));
 
         trickleIntervalRef.current = setInterval(() => {
-          if (token !== runIdRef.current) {
+          if (!isBarRunningRef.current || token !== runIdRef.current) {
             clearInterval(trickleIntervalRef.current);
+            trickleIntervalRef.current = null;
             return;
           }
           setProgress((prev) => {
@@ -202,8 +221,8 @@ export function LoadingProvider({ children }) {
 
             if (prev >= dynamicCap) return prev;
 
-            const speedFactor = profile.isSlow || waitingOnAssets ? 0.08 : 0.24;
-            const minStep = profile.isSlow || waitingOnAssets ? 0.45 : 1.6;
+            const speedFactor = profile.isSlow || waitingOnAssets ? 0.09 : 0.24;
+            const minStep = profile.isSlow || waitingOnAssets ? 0.6 : 1.8;
             const step = Math.max(minStep, (dynamicCap - prev) * speedFactor);
             return Math.min(dynamicCap, Number((prev + step).toFixed(2)));
           });
@@ -212,7 +231,7 @@ export function LoadingProvider({ children }) {
     });
 
     return { token, profile };
-  }, [clearTimers]);
+  }, [clearTimers, finishBar]);
 
   const startLoading = useCallback(() => {
     activeRequestsRef.current += 1;
@@ -238,7 +257,7 @@ export function LoadingProvider({ children }) {
     assetRatioRef.current = clamped;
     hasPendingAssetsRef.current = hasPending;
 
-    const target = Math.min(94, Math.round(28 + clamped * 64));
+    const target = Math.min(92, Math.round(28 + clamped * 60));
     setProgress((prev) => (target > prev ? target : prev));
   }, []);
 
@@ -251,6 +270,7 @@ export function LoadingProvider({ children }) {
     const complete = () => {
       if (token !== runIdRef.current) return;
       navPendingRef.current = false;
+      setIsPageLoading(false);
       hasPendingAssetsRef.current = activeRequestsRef.current > 0;
       if (activeRequestsRef.current === 0 && isBarRunningRef.current) {
         finishBar(token);
@@ -305,11 +325,15 @@ export function LoadingProvider({ children }) {
         return originalFetch.call(window, ...args);
       }
 
+      let settled = false;
       startLoading();
       try {
         return await originalFetch.call(window, ...args);
       } finally {
-        doneLoading();
+        if (!settled) {
+          settled = true;
+          doneLoading();
+        }
       }
     };
 
@@ -415,7 +439,6 @@ export function RouteLoadingObserver() {
       const total = allImages.length;
 
       if (pendingImages.length === 0) {
-        reportAssetProgress(1, false);
         assetsSettled = true;
         tryComplete();
         return;
@@ -423,7 +446,9 @@ export function RouteLoadingObserver() {
 
       const alreadyComplete = total - pendingImages.length;
       let settledPending = 0;
-      reportAssetProgress(alreadyComplete / total, true);
+      if (alreadyComplete > 0) {
+        reportAssetProgress(alreadyComplete / total, true);
+      }
 
       const onImageDone = () => {
         if (disposed) return;
@@ -449,10 +474,9 @@ export function RouteLoadingObserver() {
       });
 
       assetCapTimer = setTimeout(() => {
-        reportAssetProgress(1, false);
         assetsSettled = true;
         tryComplete();
-      }, MAX_SLOW_ASSET_WAIT_MS);
+      }, profile.maxImageWaitMs);
     };
 
     const isSuspenseMounted = Boolean(
@@ -460,12 +484,10 @@ export function RouteLoadingObserver() {
     );
 
     if (isSuspenseMounted) {
-      reportAssetProgress(0.1, true);
       assetCapTimer = setTimeout(() => {
-        reportAssetProgress(1, false);
         assetsSettled = true;
         tryComplete();
-      }, MAX_SLOW_ASSET_WAIT_MS);
+      }, profile.maxImageWaitMs);
 
       const unsubSuspense = onSuspenseSettled(() => {
         if (disposed) return;

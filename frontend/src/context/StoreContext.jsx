@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { products as fallbackCatalog } from '../data/products';
 import { defaultCmsContent } from '../data/defaultCms';
-import { StoreContext } from './useStore';
+import { ADMIN_SESSION_DURATION_MS, StoreContext } from './useStore';
 
 const PRODUCTS_STORAGE_KEY = 'shyvora_cms_products';
 const CMS_STORAGE_KEY = 'shyvora_cms_content';
 const ORDERS_STORAGE_KEY = 'shyvora_guest_orders';
 const LOCAL_ADMIN_STORAGE_KEY = 'shyvora_local_admin';
+const ADMIN_EXPIRES_STORAGE_KEY = 'shyvora_admin_expires_at';
 
 function readJson(key, fallback) {
   try {
@@ -15,6 +16,40 @@ function readJson(key, fallback) {
   } catch {
     return fallback;
   }
+}
+
+function getInitialAdminState() {
+  const localAdmin = readJson(LOCAL_ADMIN_STORAGE_KEY, null);
+  const rawExp =
+    typeof window !== 'undefined'
+      ? localStorage.getItem(ADMIN_EXPIRES_STORAGE_KEY)
+      : null;
+  const storedExp = rawExp
+    ? Number(rawExp)
+    : Number(localAdmin?.sessionExpiresAt || 0);
+
+  if (storedExp && Date.now() >= storedExp) {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
+      localStorage.removeItem(ADMIN_EXPIRES_STORAGE_KEY);
+    }
+    const onAdminRoute =
+      typeof window !== 'undefined' &&
+      window.location.pathname.startsWith('/admin');
+    return { user: null, expiredOnLoad: onAdminRoute };
+  }
+
+  if (localAdmin) {
+    return {
+      user: {
+        ...localAdmin,
+        sessionExpiresAt: storedExp || Date.now() + ADMIN_SESSION_DURATION_MS,
+      },
+      expiredOnLoad: false,
+    };
+  }
+
+  return { user: null, expiredOnLoad: false };
 }
 
 function normalizeProduct(item) {
@@ -75,9 +110,42 @@ export function StoreProvider({ children }) {
   );
   const [orders, setOrders] = useState(() => readJson(ORDERS_STORAGE_KEY, []));
   const [backendLive, setBackendLive] = useState(false);
-  const [adminUser, setAdminUser] = useState(() =>
-    readJson(LOCAL_ADMIN_STORAGE_KEY, null)
+  const [initialAdmin] = useState(getInitialAdminState);
+  const [adminUser, setAdminUser] = useState(initialAdmin.user);
+  const [sessionExpired, setSessionExpired] = useState(initialAdmin.expiredOnLoad);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState(
+    initialAdmin.expiredOnLoad
   );
+  const revokingRef = useRef(false);
+
+  const revokeExpiredSession = useCallback(async () => {
+    if (revokingRef.current) return;
+    revokingRef.current = true;
+    localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
+    localStorage.removeItem(ADMIN_EXPIRES_STORAGE_KEY);
+    setAdminUser(null);
+    setSessionExpired(true);
+    setSessionExpiredNotice(true);
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        skipTopLoader: true,
+      });
+    } catch {
+      // Ignore offline errors
+    } finally {
+      revokingRef.current = false;
+    }
+  }, []);
+
+  const dismissSessionExpired = useCallback(() => {
+    setSessionExpired(false);
+  }, []);
+
+  const clearSessionExpiredNotice = useCallback(() => {
+    setSessionExpiredNotice(false);
+  }, []);
 
   const persistProducts = useCallback((nextList) => {
     const normalized = nextList.map(normalizeProduct);
@@ -129,6 +197,7 @@ export function StoreProvider({ children }) {
           persistCms(cmsData);
         }
 
+        const hadLiveMeta = Boolean(localStorage.getItem(ADMIN_EXPIRES_STORAGE_KEY));
         const profileRes = await fetch('/api/auth/profile', {
           credentials: 'include',
           skipTopLoader: true,
@@ -136,7 +205,23 @@ export function StoreProvider({ children }) {
         if (!cancelled && profileRes.ok) {
           const user = await profileRes.json();
           if (user?.isAdmin) {
-            setAdminUser({ ...user, mode: 'live' });
+            const expiresAt =
+              Number(user.sessionExpiresAt || 0) ||
+              Number(localStorage.getItem(ADMIN_EXPIRES_STORAGE_KEY) || 0) ||
+              Date.now() + ADMIN_SESSION_DURATION_MS;
+
+            if (Date.now() >= expiresAt) {
+              await revokeExpiredSession();
+            } else {
+              localStorage.setItem(ADMIN_EXPIRES_STORAGE_KEY, String(expiresAt));
+              setAdminUser({ ...user, mode: 'live', sessionExpiresAt: expiresAt });
+            }
+          }
+        } else if (!cancelled && profileRes.status === 401 && hadLiveMeta) {
+          if (window.location.pathname.startsWith('/admin')) {
+            await revokeExpiredSession();
+          } else {
+            localStorage.removeItem(ADMIN_EXPIRES_STORAGE_KEY);
           }
         }
       } catch {
@@ -148,7 +233,45 @@ export function StoreProvider({ children }) {
     return () => {
       cancelled = true;
     };
-  }, [persistCms, persistProducts]);
+  }, [persistCms, persistProducts, revokeExpiredSession]);
+
+  // Enforce automatic 2-hour session revocation (including after system sleep/tab backgrounding).
+  useEffect(() => {
+    if (!adminUser) return undefined;
+
+    const expiresAt = Number(adminUser.sessionExpiresAt || 0);
+    if (!expiresAt) return undefined;
+
+    const checkExpiry = () => {
+      if (Date.now() >= expiresAt) {
+        revokeExpiredSession();
+        return true;
+      }
+      return false;
+    };
+
+    if (checkExpiry()) return undefined;
+
+    const remainingMs = Math.max(0, expiresAt - Date.now());
+    const timer = setTimeout(() => {
+      revokeExpiredSession();
+    }, remainingMs);
+
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkExpiry();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
+
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
+    };
+  }, [adminUser, revokeExpiredSession]);
 
   // Guest Pay & Go Order Placement (no sign-in required)
   const placeGuestOrder = useCallback(
@@ -298,10 +421,16 @@ export function StoreProvider({ children }) {
           if (!user.isAdmin) {
             throw new Error('This account does not have Admin CMS access.');
           }
-          const session = { ...user, mode: 'live' };
+          const sessionExpiresAt =
+            Number(user.sessionExpiresAt || 0) ||
+            Date.now() + ADMIN_SESSION_DURATION_MS;
+          const session = { ...user, mode: 'live', sessionExpiresAt };
+          localStorage.setItem(ADMIN_EXPIRES_STORAGE_KEY, String(sessionExpiresAt));
+          localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
+          setSessionExpired(false);
+          setSessionExpiredNotice(false);
           setAdminUser(session);
           setBackendLive(true);
-          localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
           return session;
         }
 
@@ -330,19 +459,29 @@ export function StoreProvider({ children }) {
       );
     }
 
+    const sessionExpiresAt = Date.now() + ADMIN_SESSION_DURATION_MS;
     const localSession = {
       _id: 'local-admin',
       name: 'Shyvora Admin',
       email: 'admin@shyvora.com',
       isAdmin: true,
       mode: 'local',
+      sessionExpiresAt,
     };
-    setAdminUser(localSession);
+    localStorage.setItem(ADMIN_EXPIRES_STORAGE_KEY, String(sessionExpiresAt));
     localStorage.setItem(LOCAL_ADMIN_STORAGE_KEY, JSON.stringify(localSession));
+    setSessionExpired(false);
+    setSessionExpiredNotice(false);
+    setAdminUser(localSession);
     return localSession;
   }, []);
 
   const logoutAdmin = useCallback(async () => {
+    localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
+    localStorage.removeItem(ADMIN_EXPIRES_STORAGE_KEY);
+    setAdminUser(null);
+    setSessionExpired(false);
+    setSessionExpiredNotice(false);
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -352,8 +491,6 @@ export function StoreProvider({ children }) {
     } catch {
       // Ignore offline errors
     }
-    setAdminUser(null);
-    localStorage.removeItem(LOCAL_ADMIN_STORAGE_KEY);
   }, []);
 
   const refreshAdminData = useCallback(async () => {
@@ -364,6 +501,10 @@ export function StoreProvider({ children }) {
         fetch('/api/orders', { credentials: 'include' }),
         fetch('/api/cms'),
       ]);
+      if (prodRes.status === 401 || ordRes.status === 401) {
+        await revokeExpiredSession();
+        return;
+      }
       if (prodRes.ok) {
         const list = await prodRes.json();
         if (Array.isArray(list)) persistProducts(list);
@@ -379,7 +520,7 @@ export function StoreProvider({ children }) {
     } catch {
       // Keep cached data if network drops
     }
-  }, [adminUser, persistCms, persistOrders, persistProducts]);
+  }, [adminUser, persistCms, persistOrders, persistProducts, revokeExpiredSession]);
 
   // Admin Product CRUD
   const addProduct = useCallback(
@@ -391,6 +532,10 @@ export function StoreProvider({ children }) {
           credentials: 'include',
           body: JSON.stringify(draft),
         });
+        if (res.status === 401) {
+          await revokeExpiredSession();
+          return null;
+        }
         if (res.ok) {
           const created = normalizeProduct(await res.json());
           persistProducts([created, ...products]);
@@ -406,7 +551,7 @@ export function StoreProvider({ children }) {
       persistProducts([created, ...products]);
       return created;
     },
-    [adminUser, persistProducts, products]
+    [adminUser, persistProducts, products, revokeExpiredSession]
   );
 
   const updateProduct = useCallback(
@@ -418,6 +563,10 @@ export function StoreProvider({ children }) {
           credentials: 'include',
           body: JSON.stringify(patch),
         });
+        if (res.status === 401) {
+          await revokeExpiredSession();
+          return null;
+        }
         if (res.ok) {
           const updated = normalizeProduct(await res.json());
           persistProducts(products.map((p) => (p.id === String(id) ? updated : p)));
@@ -431,20 +580,24 @@ export function StoreProvider({ children }) {
       persistProducts(next);
       return next.find((p) => p.id === String(id));
     },
-    [adminUser, persistProducts, products]
+    [adminUser, persistProducts, products, revokeExpiredSession]
   );
 
   const deleteProduct = useCallback(
     async (id) => {
       if (adminUser?.mode === 'live') {
-        await fetch(`/api/products/${id}`, {
+        const res = await fetch(`/api/products/${id}`, {
           method: 'DELETE',
           credentials: 'include',
-        }).catch(() => {});
+        }).catch(() => null);
+        if (res?.status === 401) {
+          await revokeExpiredSession();
+          return;
+        }
       }
       persistProducts(products.filter((p) => p.id !== String(id)));
     },
-    [adminUser, persistProducts, products]
+    [adminUser, persistProducts, products, revokeExpiredSession]
   );
 
   // Admin Order Status Update
@@ -457,6 +610,10 @@ export function StoreProvider({ children }) {
           credentials: 'include',
           body: JSON.stringify({ status, trackingNote }),
         });
+        if (res.status === 401) {
+          await revokeExpiredSession();
+          return null;
+        }
         if (res.ok) {
           const updated = await res.json();
           persistOrders(
@@ -499,7 +656,7 @@ export function StoreProvider({ children }) {
           String(o.orderNumber) === String(orderId)
       );
     },
-    [adminUser, orders, persistOrders]
+    [adminUser, orders, persistOrders, revokeExpiredSession]
   );
 
   // Admin Storefront CMS Save
@@ -512,13 +669,17 @@ export function StoreProvider({ children }) {
           credentials: 'include',
           body: JSON.stringify(nextCms),
         });
+        if (res.status === 401) {
+          await revokeExpiredSession();
+          return null;
+        }
         if (res.ok) {
           return persistCms(await res.json());
         }
       }
       return persistCms(nextCms);
     },
-    [adminUser, persistCms]
+    [adminUser, persistCms, revokeExpiredSession]
   );
 
   const resetCms = useCallback(
@@ -539,6 +700,10 @@ export function StoreProvider({ children }) {
       orders,
       backendLive,
       adminUser,
+      sessionExpired,
+      sessionExpiredNotice,
+      dismissSessionExpired,
+      clearSessionExpiredNotice,
       placeGuestOrder,
       lookupOrders,
       loginAdmin,
@@ -558,6 +723,10 @@ export function StoreProvider({ children }) {
       orders,
       backendLive,
       adminUser,
+      sessionExpired,
+      sessionExpiredNotice,
+      dismissSessionExpired,
+      clearSessionExpiredNotice,
       placeGuestOrder,
       lookupOrders,
       loginAdmin,

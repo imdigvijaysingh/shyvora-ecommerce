@@ -10,18 +10,22 @@ function ensureDb(res) {
     return true;
 }
 
+const SESSION_DURATION_MS = 2 * 60 * 60 * 1000; // 2 hours in ms
+
 // Generate JWT Helper
 const generateToken = (res, userId) => {
     const token = jwt.sign({ userId }, process.env.JWT_SECRET, {
-        expiresIn: '1h', // 1 hour session as requested
+        expiresIn: '2h', // 2 hour session
     });
 
     res.cookie('jwt', token, {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production', // Use secure cookies in production
         sameSite: 'strict', // Prevent CSRF attacks
-        maxAge: 60 * 60 * 1000, // 1 hour in ms
+        maxAge: SESSION_DURATION_MS, // 2 hours in ms
     });
+
+    return Date.now() + SESSION_DURATION_MS;
 };
 
 // @desc    Auth user & get token
@@ -34,13 +38,14 @@ const loginUser = async (req, res) => {
     const user = await User.findOne({ email });
 
     if (user && (await user.matchPassword(password))) {
-        generateToken(res, user._id);
+        const sessionExpiresAt = generateToken(res, user._id);
 
         res.json({
             _id: user._id,
             name: user.name,
             email: user.email,
             isAdmin: user.isAdmin,
+            sessionExpiresAt,
         });
     } else {
         res.status(401).json({ message: 'Invalid email or password' });
@@ -67,13 +72,14 @@ const registerUser = async (req, res) => {
     });
 
     if (user) {
-        generateToken(res, user._id);
+        const sessionExpiresAt = generateToken(res, user._id);
 
         res.status(201).json({
             _id: user._id,
             name: user.name,
             email: user.email,
             isAdmin: user.isAdmin,
+            sessionExpiresAt,
         });
     } else {
         res.status(400).json({ message: 'Invalid user data' });
@@ -86,6 +92,8 @@ const registerUser = async (req, res) => {
 const logoutUser = (req, res) => {
     res.cookie('jwt', '', {
         httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
         expires: new Date(0),
     });
 
@@ -105,6 +113,7 @@ const getUserProfile = async (req, res) => {
             name: user.name,
             email: user.email,
             isAdmin: user.isAdmin,
+            sessionExpiresAt: req.tokenExp || null,
         });
     } else {
         res.status(404).json({ message: 'User not found' });

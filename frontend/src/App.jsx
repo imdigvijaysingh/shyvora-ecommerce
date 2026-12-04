@@ -16,6 +16,7 @@ import {
 import { useTopLoader } from './context/topLoaderContext';
 import TopLoadingBar from './components/TopLoadingBar';
 import CartBarOverlay from './components/CartBarOverlay';
+import SessionExpiredOverlay from './components/SessionExpiredOverlay';
 import Header from './components/Header';
 import Breadcrumbs from './components/Breadcrumbs';
 import Home from './pages/Home';
@@ -155,6 +156,7 @@ function App() {
         <BrowserRouter>
           <LoadingProvider>
             <TopLoadingBar />
+            <SessionExpiredOverlay />
             <RouteLoadingObserver />
             <AppRoutes />
           </LoadingProvider>
